@@ -1,9 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Net;
 using System.Net.Http;
 using System.Text;
-using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using System.Web;
@@ -13,7 +13,13 @@ namespace CsXray.Services
 {
     public static class LinkParser
     {
-        private static readonly HttpClient _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        private static readonly HttpClient _httpClient = CreateHttpClient();
+
+        private static HttpClient CreateHttpClient()
+        {
+            ServicePointManager.SecurityProtocol |= SecurityProtocolType.Tls12;
+            return new HttpClient { Timeout = TimeSpan.FromSeconds(15) };
+        }
 
         public static List<NodeConfig> ImportFromText(string text)
         {
@@ -123,25 +129,24 @@ namespace CsXray.Services
             string json = TryBase64Decode(b64);
             if (string.IsNullOrWhiteSpace(json)) return null;
 
-            using var doc = JsonDocument.Parse(json);
-            var root = doc.RootElement;
+            if (JsonHelper.DeserializeObject(json) is not Dictionary<string, object> root) return null;
 
             var node = new NodeConfig
             {
                 Protocol = "vmess",
-                Address = GetJsonString(root, "add") ?? "127.0.0.1",
-                Port = GetJsonInt(root, "port", 443),
-                UserId = GetJsonString(root, "id") ?? "",
-                Security = GetJsonString(root, "scy") ?? "auto",
-                Network = GetJsonString(root, "net") ?? "tcp",
-                Path = GetJsonString(root, "path") ?? "",
-                Host = GetJsonString(root, "host") ?? "",
-                Tls = GetJsonString(root, "tls") ?? "none",
-                Ps = GetJsonString(root, "ps") ?? "VMess 节点"
+                Address = GetDictString(root, "add") ?? "127.0.0.1",
+                Port = GetDictInt(root, "port", 443),
+                UserId = GetDictString(root, "id") ?? "",
+                Security = GetDictString(root, "scy") ?? "auto",
+                Network = GetDictString(root, "net") ?? "tcp",
+                Path = GetDictString(root, "path") ?? "",
+                Host = GetDictString(root, "host") ?? "",
+                Tls = GetDictString(root, "tls") ?? "none",
+                Ps = GetDictString(root, "ps") ?? "VMess 节点"
             };
 
-            string? sni = GetJsonString(root, "sni");
-            if (!string.IsNullOrEmpty(sni)) node.Host = sni;
+            string? sni = GetDictString(root, "sni");
+            if (!string.IsNullOrEmpty(sni)) node.Host = sni!;
 
             return node;
         }
@@ -217,7 +222,7 @@ namespace CsXray.Services
                 string decodedUser = TryBase64Decode(userinfoPart);
                 if (string.IsNullOrEmpty(decodedUser)) decodedUser = userinfoPart;
 
-                var userTokens = decodedUser.Split(':', 2);
+                var userTokens = decodedUser.Split(new[] { ':' }, 2);
                 if (userTokens.Length == 2)
                 {
                     method = userTokens[0];
@@ -322,7 +327,7 @@ namespace CsXray.Services
                         ["tls"] = node.Tls,
                         ["sni"] = node.Host
                     };
-                    string vmessJson = JsonSerializer.Serialize(vmessObj);
+                    string vmessJson = JsonHelper.Serialize(vmessObj);
                     return "vmess://" + Convert.ToBase64String(Encoding.UTF8.GetBytes(vmessJson));
 
                 case "vless":
@@ -367,23 +372,23 @@ namespace CsXray.Services
         private static List<NodeConfig> TryParseJsonArray(string json)
         {
             var list = new List<NodeConfig>();
-            using var doc = JsonDocument.Parse(json);
-            if (doc.RootElement.ValueKind != JsonValueKind.Array) return list;
+            if (JsonHelper.DeserializeObject(json) is not object[] arr) return list;
 
-            foreach (var item in doc.RootElement.EnumerateArray())
+            foreach (var elem in arr)
             {
+                if (elem is not Dictionary<string, object> item) continue;
                 var n = new NodeConfig
                 {
-                    Protocol = GetJsonString(item, "protocol") ?? "vmess",
-                    Address = GetJsonString(item, "address") ?? "127.0.0.1",
-                    Port = GetJsonInt(item, "port", 443),
-                    UserId = GetJsonString(item, "id") ?? GetJsonString(item, "uuid") ?? GetJsonString(item, "password") ?? "",
-                    Security = GetJsonString(item, "security") ?? "auto",
-                    Network = GetJsonString(item, "network") ?? "tcp",
-                    Path = GetJsonString(item, "path") ?? "",
-                    Host = GetJsonString(item, "host") ?? GetJsonString(item, "sni") ?? "",
-                    Tls = GetJsonString(item, "tls") ?? "none",
-                    Ps = GetJsonString(item, "ps") ?? "节点"
+                    Protocol = GetDictString(item, "protocol") ?? "vmess",
+                    Address = GetDictString(item, "address") ?? "127.0.0.1",
+                    Port = GetDictInt(item, "port", 443),
+                    UserId = GetDictString(item, "id") ?? GetDictString(item, "uuid") ?? GetDictString(item, "password") ?? "",
+                    Security = GetDictString(item, "security") ?? "auto",
+                    Network = GetDictString(item, "network") ?? "tcp",
+                    Path = GetDictString(item, "path") ?? "",
+                    Host = GetDictString(item, "host") ?? GetDictString(item, "sni") ?? "",
+                    Tls = GetDictString(item, "tls") ?? "none",
+                    Ps = GetDictString(item, "ps") ?? "节点"
                 };
                 list.Add(n);
             }
@@ -406,22 +411,21 @@ namespace CsXray.Services
             }
         }
 
-        private static string? GetJsonString(JsonElement el, string prop)
+        private static string? GetDictString(Dictionary<string, object> dict, string prop)
         {
-            if (el.TryGetProperty(prop, out var v))
+            if (dict.TryGetValue(prop, out var v) && v != null)
             {
-                if (v.ValueKind == JsonValueKind.String) return v.GetString();
                 return v.ToString();
             }
             return null;
         }
 
-        private static int GetJsonInt(JsonElement el, string prop, int defaultVal)
+        private static int GetDictInt(Dictionary<string, object> dict, string prop, int defaultVal)
         {
-            if (el.TryGetProperty(prop, out var v))
+            if (dict.TryGetValue(prop, out var v) && v != null)
             {
-                if (v.ValueKind == JsonValueKind.Number && v.TryGetInt32(out int n)) return n;
-                if (v.ValueKind == JsonValueKind.String && int.TryParse(v.GetString(), out int s)) return s;
+                if (v is int i) return i;
+                if (int.TryParse(v.ToString(), out int parsed)) return parsed;
             }
             return defaultVal;
         }

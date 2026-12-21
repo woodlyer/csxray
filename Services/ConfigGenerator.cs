@@ -1,24 +1,24 @@
 using System;
 using System.Collections.Generic;
-using System.Text.Json;
 using CsXray.Models;
 
 namespace CsXray.Services
 {
     public static class ConfigGenerator
     {
-        public static string Generate(NodeConfig node, AppSettings settings)
+        public static Dictionary<string, object> BuildDefaultCoreTemplate(AppSettings settings)
         {
+            string listenAddr = settings.AllowLan ? "0.0.0.0" : "127.0.0.1";
             var config = new Dictionary<string, object>();
 
             // 1. Inbounds
-            var inbounds = new List<object>
+            config["inbounds"] = new List<object>
             {
                 new Dictionary<string, object>
                 {
                     ["tag"] = "socks",
                     ["port"] = settings.SocksPort,
-                    ["listen"] = "127.0.0.1",
+                    ["listen"] = listenAddr,
                     ["protocol"] = "socks",
                     ["sniffing"] = new Dictionary<string, object>
                     {
@@ -36,7 +36,7 @@ namespace CsXray.Services
                 {
                     ["tag"] = "http",
                     ["port"] = settings.HttpPort,
-                    ["listen"] = "127.0.0.1",
+                    ["listen"] = listenAddr,
                     ["protocol"] = "http",
                     ["sniffing"] = new Dictionary<string, object>
                     {
@@ -47,11 +47,174 @@ namespace CsXray.Services
                     ["settings"] = new Dictionary<string, object>()
                 }
             };
-            config["inbounds"] = inbounds;
 
-            // 2. Outbounds
-            var outbounds = new List<object>();
+            // 2. Outbounds placeholder
+            config["outbounds"] = new List<object>
+            {
+                new Dictionary<string, object> { ["tag"] = "proxy" },
+                new Dictionary<string, object>
+                {
+                    ["tag"] = "direct",
+                    ["protocol"] = "freedom",
+                    ["settings"] = new Dictionary<string, object>()
+                },
+                new Dictionary<string, object>
+                {
+                    ["tag"] = "block",
+                    ["protocol"] = "blackhole",
+                    ["settings"] = new Dictionary<string, object>
+                    {
+                        ["response"] = new Dictionary<string, string> { ["type"] = "http" }
+                    }
+                }
+            };
 
+            // 3. DNS (防泄漏 + 国内外智能分流)
+            config["dns"] = new Dictionary<string, object>
+            {
+                ["queryStrategy"] = "UseIPv4",
+                ["servers"] = new object[]
+                {
+                    new Dictionary<string, object>
+                    {
+                        ["address"] = "https+local://223.5.5.5/dns-query",
+                        ["domains"] = new[] { "geosite:cn" },
+                        ["expectIPs"] = new[] { "geoip:cn" }
+                    },
+                    new Dictionary<string, object>
+                    {
+                        ["address"] = "223.5.5.5",
+                        ["port"] = 53,
+                        ["domains"] = new[] { "geosite:cn" },
+                        ["expectIPs"] = new[] { "geoip:cn" }
+                    },
+                    new Dictionary<string, object>
+                    {
+                        ["address"] = "https://1.1.1.1/dns-query",
+                        ["domains"] = new[] { "geosite:geolocation-!cn" }
+                    },
+                    "https://1.1.1.1/dns-query",
+                    "tcp://8.8.8.8:53",
+                    "223.5.5.5"
+                }
+            };
+
+            // 4. Routing
+            config["routing"] = new Dictionary<string, object>
+            {
+                ["domainStrategy"] = "AsIs",
+                ["rules"] = new object[]
+                {
+                    new Dictionary<string, object>
+                    {
+                        ["type"] = "field",
+                        ["outboundTag"] = "direct",
+                        ["domain"] = new[] { "geosite:cn" }
+                    },
+                    new Dictionary<string, object>
+                    {
+                        ["type"] = "field",
+                        ["outboundTag"] = "direct",
+                        ["ip"] = new[] { "geoip:cn", "geoip:private" }
+                    }
+                }
+            };
+
+            // 5. Log
+            config["log"] = new Dictionary<string, string>
+            {
+                ["loglevel"] = "warning"
+            };
+
+            return config;
+        }
+
+        public static string GetDefaultCoreTemplateJson(AppSettings settings)
+        {
+            return JsonHelper.SerializeIndented(BuildDefaultCoreTemplate(settings));
+        }
+
+        public static string Generate(NodeConfig node, AppSettings settings)
+        {
+            string listenAddr = settings.AllowLan ? "0.0.0.0" : "127.0.0.1";
+            Dictionary<string, object>? config = null;
+
+            if (!string.IsNullOrWhiteSpace(settings.CustomCoreTemplateJson))
+            {
+                try
+                {
+                    config = JsonHelper.DeserializeObject(settings.CustomCoreTemplateJson!) as Dictionary<string, object>;
+                }
+                catch
+                {
+                    config = null;
+                }
+            }
+
+            if (config == null)
+            {
+                config = BuildDefaultCoreTemplate(settings);
+            }
+
+            // Update inbound ports & listen address
+            if (config.TryGetValue("inbounds", out var inbObj) && inbObj is System.Collections.IEnumerable inbEnum)
+            {
+                foreach (var item in inbEnum)
+                {
+                    if (item is Dictionary<string, object> ib)
+                    {
+                        string tag = ib.TryGetValue("tag", out var t) ? t?.ToString() ?? "" : "";
+                        string protoIn = ib.TryGetValue("protocol", out var p) ? p?.ToString() ?? "" : "";
+                        if (tag == "socks" || tag == "proxy" || protoIn == "socks")
+                        {
+                            ib["port"] = settings.SocksPort;
+                            ib["listen"] = listenAddr;
+                        }
+                        else if (tag == "http" || tag == "http_proxy" || protoIn == "http")
+                        {
+                            ib["port"] = settings.HttpPort;
+                            ib["listen"] = listenAddr;
+                        }
+                    }
+                }
+            }
+
+            var proxyOutbound = BuildProxyOutbound(node);
+
+            if (config.TryGetValue("outbounds", out var outObj) && outObj is System.Collections.IEnumerable outEnum)
+            {
+                var updatedOutbounds = new List<object>();
+                bool replaced = false;
+                foreach (var item in outEnum)
+                {
+                    if (item is Dictionary<string, object> ob &&
+                        ob.TryGetValue("tag", out var tagVal) &&
+                        string.Equals(tagVal?.ToString(), "proxy", StringComparison.OrdinalIgnoreCase))
+                    {
+                        updatedOutbounds.Add(proxyOutbound);
+                        replaced = true;
+                    }
+                    else
+                    {
+                        updatedOutbounds.Add(item);
+                    }
+                }
+                if (!replaced)
+                {
+                    updatedOutbounds.Insert(0, proxyOutbound);
+                }
+                config["outbounds"] = updatedOutbounds;
+            }
+            else
+            {
+                config["outbounds"] = new List<object> { proxyOutbound };
+            }
+
+            return JsonHelper.SerializeIndented(config);
+        }
+
+        private static Dictionary<string, object> BuildProxyOutbound(NodeConfig node)
+        {
             var proxyOutbound = new Dictionary<string, object>
             {
                 ["tag"] = "proxy"
@@ -264,57 +427,7 @@ namespace CsXray.Services
             }
 
             proxyOutbound["streamSettings"] = stream;
-            outbounds.Add(proxyOutbound);
-
-            // Direct outbound
-            outbounds.Add(new Dictionary<string, object>
-            {
-                ["tag"] = "direct",
-                ["protocol"] = "freedom",
-                ["settings"] = new Dictionary<string, object>()
-            });
-
-            // Block outbound
-            outbounds.Add(new Dictionary<string, object>
-            {
-                ["tag"] = "block",
-                ["protocol"] = "blackhole",
-                ["settings"] = new Dictionary<string, object>
-                {
-                    ["response"] = new Dictionary<string, string> { ["type"] = "http" }
-                }
-            });
-
-            config["outbounds"] = outbounds;
-
-            // 3. Routing
-            config["routing"] = new Dictionary<string, object>
-            {
-                ["domainStrategy"] = "IPIfNonMatch",
-                ["rules"] = new object[]
-                {
-                    new Dictionary<string, object>
-                    {
-                        ["type"] = "field",
-                        ["outboundTag"] = "direct",
-                        ["domain"] = new[] { "geosite:cn" }
-                    },
-                    new Dictionary<string, object>
-                    {
-                        ["type"] = "field",
-                        ["outboundTag"] = "direct",
-                        ["ip"] = new[] { "geoip:cn", "geoip:private" }
-                    }
-                }
-            };
-
-            // 4. Log
-            config["log"] = new Dictionary<string, string>
-            {
-                ["loglevel"] = "warning"
-            };
-
-            return JsonSerializer.Serialize(config, new JsonSerializerOptions { WriteIndented = true });
+            return proxyOutbound;
         }
     }
 }

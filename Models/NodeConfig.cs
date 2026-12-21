@@ -1,7 +1,7 @@
 using System;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
-using System.Text.Json.Serialization;
+using System.Web.Script.Serialization;
 
 namespace CsXray.Models
 {
@@ -123,25 +123,25 @@ namespace CsXray.Models
             }
         }
 
-        [JsonIgnore]
+        [ScriptIgnore]
         public string DelayText
         {
             get
             {
-                if (_delay == -2) return "-";
-                if (_delay == -1) return "超时";
-                return $"{_delay} ms";
+                if (_delay == -2) return "";
+                if (_delay == -1) return "不可用";
+                return $"{_delay / 1000.0:0.00}秒";
             }
         }
 
-        [JsonIgnore]
+        [ScriptIgnore]
         public string Status
         {
             get => _status;
             set => SetField(ref _status, value);
         }
 
-        [JsonIgnore]
+        [ScriptIgnore]
         public bool IsActive
         {
             get => _isActive;

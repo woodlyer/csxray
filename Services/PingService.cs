@@ -19,12 +19,17 @@ namespace CsXray.Services
             }
 
             var sw = Stopwatch.StartNew();
-            using var cts = new CancellationTokenSource(timeoutMs);
 
             try
             {
                 using var client = new TcpClient();
-                await client.ConnectAsync(node.Address, node.Port, cts.Token);
+                var connectTask = client.ConnectAsync(node.Address, node.Port);
+                var completed = await Task.WhenAny(connectTask, Task.Delay(timeoutMs));
+                if (completed != connectTask)
+                {
+                    throw new TimeoutException();
+                }
+                await connectTask;
                 sw.Stop();
                 int ms = (int)sw.ElapsedMilliseconds;
                 node.Delay = ms;
@@ -38,9 +43,11 @@ namespace CsXray.Services
             }
         }
 
-        public async Task TestAllNodesAsync(IEnumerable<NodeConfig> nodes, Action<NodeConfig>? onNodeTested = null)
+        public async Task TestAllNodesAsync(IEnumerable<NodeConfig> nodes, int maxConcurrency = 20, Action<NodeConfig>? onNodeTested = null)
         {
-            using var semaphore = new SemaphoreSlim(10, 10); // max 10 concurrent connections
+            if (maxConcurrency < 1) maxConcurrency = 1;
+            if (maxConcurrency > 100) maxConcurrency = 100;
+            using var semaphore = new SemaphoreSlim(maxConcurrency, maxConcurrency);
             var tasks = new List<Task>();
 
             foreach (var node in nodes)

@@ -84,7 +84,7 @@ namespace CsXray.Services
                 {
                     string jsonConfig = ConfigGenerator.Generate(node, settings);
                     string configPath = Path.Combine(coreDir, "config.json");
-                    File.WriteAllText(configPath, jsonConfig, Encoding.UTF8);
+                    File.WriteAllText(configPath, jsonConfig, new UTF8Encoding(false));
 
                     var psi = new ProcessStartInfo
                     {
@@ -127,6 +127,14 @@ namespace CsXray.Services
                     _process.BeginOutputReadLine();
                     _process.BeginErrorReadLine();
 
+                    // 等待 250ms 检测是否因端口占用或配置错误而立即退出
+                    if (_process.WaitForExit(250))
+                    {
+                        LogReceived?.Invoke($"[错误] Xray 核心启动后立即退出 (退出码: {_process.ExitCode})，请检查本地端口是否被占用或节点配置是否正确。");
+                        StatusChanged?.Invoke(false);
+                        return false;
+                    }
+
                     LogReceived?.Invoke($"[启动] 成功启动 Xray 核心 (节点: {node.Ps} - {node.Address}:{node.Port})");
                     StatusChanged?.Invoke(true);
                     return true;
@@ -150,7 +158,7 @@ namespace CsXray.Services
                     {
                         if (!_process.HasExited)
                         {
-                            _process.Kill(true);
+                            _process.Kill();
                             _process.WaitForExit(1000);
                         }
                     }
